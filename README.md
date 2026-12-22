@@ -4,6 +4,10 @@ Two-wheeled self-balancing robot built around an STM32F446RE, with a custom PCB 
 
 **Status: work in progress.** The robot does not balance yet. So far the IMU driver, tilt estimation and a verified 200 Hz loop are working; motors and control are still to come.
 
+<img src="docs/bench_setup.jpg" alt="Bench setup" width="450">
+
+*Bench setup: NUCLEO-F446RE with an LSM6DSOX IMU over STEMMA QT; logic analyzer probing PA5 (D13) for loop timing.*
+
 ## Hardware (so far)
 
 - NUCLEO-F446RE (STM32F446RE, 84 MHz from HSI via PLL)
@@ -25,7 +29,7 @@ C with no RTOS; STM32 HAL for peripheral initialisation, register-level I2C tran
 - **I2C:** register-level read/write routines (SR1/SR2 polling, ACK/NACK handling, timeouts).
 - **IMU:** configured for 208 Hz output, ±2 g accelerometer, 250 dps gyro, with block data update and register auto-increment. Data is read as a 12-byte burst.
 - **Control loop:** a TIM6 interrupt at 200 Hz sets a flag; the main loop does the work (nothing in the ISR). An overrun counter detects missed deadlines.
-- **IMU fault handling:** at startup the WHO_AM_I value, the config writes and every calibration read are checked; on failure the firmware prints the error once per second and does not start the loop. In the loop, failed reads are counted (`rf` in the serial output). After any I2C error or timeout, `i2c_recover()` frees a stuck bus (up to 9 SCL pulses and a manual STOP) and re-initialises the peripheral. I2C timeouts are about 1 ms.
+- **IMU fault handling:** at startup the WHO_AM_I value, the config writes and every calibration read are checked; on failure the firmware prints the error once per second and does not start the loop. In the loop, failed reads are counted (`rf` in the serial output). After any I2C error or timeout, `i2c_recover()` frees a stuck bus (up to 9 SCL pulses and a manual STOP) and re-initialises the peripheral. I2C timeouts are about 1 ms. At boot the bus is recovered and the IMU is soft-reset (CTRL3_C `SW_RESET`) before it is configured, since the IMU keeps its state across an MCU reset. `Error_Handler` reports over UART and blinks LD2 instead of hanging silently.
 - **Tilt estimation:** gyro bias is calibrated at startup (400 samples over 2 s), then a complementary filter (alpha = 0.98) fuses the gyro rate with the accelerometer angle from `atan2`. After repeated tilting, gyro-only integration drifted to about -146° while the fused estimate tracked the accelerometer at about -109°.
 
 ## Timing verification
@@ -44,6 +48,24 @@ The 365 µs / 7.3% figure covers the loop work only. Every 40th iteration also d
 
 ![Loop period](docs/loop_period.png)
 ![Loop width](docs/loop_width.png)
+
+## Fault handling: before and after
+
+A code review of the first version found that I2C failures were silent and the I2C timeout was far longer than the loop period. To test it, I unplugged the IMU while the loop was running.
+
+**Before (original firmware):** the angles freeze on stale data with no warning, and the overrun counter jumps by about 320 per print line. Each failed read blocked for tens of milliseconds, so the 200 Hz loop missed hundreds of deadlines.
+
+![Fault before](docs/fault_before.png)
+
+**After (fault handling added):** the read-failure counter `rf` climbs by exactly 40 per line (every read fails, and there are 40 loop iterations per print), while `ov` stays at 0, so the loop keeps its 5 ms period. Resetting with the IMU disconnected stops at the startup check with a clear error instead of running on bad data.
+
+![Fault after](docs/fault_after.png)
+
+Normal boot with the startup progress messages:
+
+![Boot log](docs/boot_log.png)
+
+*Note: plugging the IMU in while the board is powered and then pressing RESET can leave the Nucleo's on-board ST-LINK unresponsive (no serial output, and the debugger reports a USB communication error) until the board is power-cycled. Power the board off before connecting or disconnecting sensors.*
 
 ## Build and flash
 
