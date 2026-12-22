@@ -1,0 +1,66 @@
+# Self-Balancing Robot
+
+Two-wheeled self-balancing robot built around an STM32F446RE, with a custom PCB planned later.
+
+**Status: work in progress.** The robot does not balance yet. So far the IMU driver, tilt estimation and a verified 200 Hz loop are working; motors and control are still to come.
+
+## Hardware (so far)
+
+- NUCLEO-F446RE (STM32F446RE, 84 MHz from HSI via PLL)
+- Adafruit LSM6DSOX 6-DoF IMU over STEMMA QT, on I2C1 (PB8 = SCL, PB9 = SDA) at 400 kHz
+
+### IMU wiring
+
+| STEMMA QT wire | Signal | Nucleo pin |
+|---|---|---|
+| Red | 3V3 | 3V3 |
+| Black | GND | GND |
+| Blue | SDA | D14 / PB9 |
+| Yellow | SCL | D15 / PB8 |
+
+## Firmware
+
+C with no RTOS; STM32 HAL for peripheral initialisation, register-level I2C transfers.
+
+- **I2C:** register-level read/write routines (SR1/SR2 polling, ACK/NACK handling, timeouts).
+- **IMU:** configured for 208 Hz output, ±2 g accelerometer, 250 dps gyro, with block data update and register auto-increment. Data is read as a 12-byte burst.
+- **Control loop:** a TIM6 interrupt at 200 Hz sets a flag; the main loop does the work (nothing in the ISR). An overrun counter detects missed deadlines.
+- **IMU fault handling:** at startup the WHO_AM_I value, the config writes and every calibration read are checked; on failure the firmware prints the error once per second and does not start the loop. In the loop, failed reads are counted (`rf` in the serial output). After any I2C error or timeout, `i2c_recover()` frees a stuck bus (up to 9 SCL pulses and a manual STOP) and re-initialises the peripheral. I2C timeouts are about 1 ms.
+- **Tilt estimation:** gyro bias is calibrated at startup (400 samples over 2 s), then a complementary filter (alpha = 0.98) fuses the gyro rate with the accelerometer angle from `atan2`. After repeated tilting, gyro-only integration drifted to about -146° while the fused estimate tracked the accelerometer at about -109°.
+
+## Timing verification
+
+PA5 (D13) goes high during each loop iteration. It was measured with a logic analyzer in PulseView.
+
+| Metric | Result |
+|---|---|
+| Loop period | 5.006 ms (199.76 Hz) |
+| Loop execution time | 365 µs (~7.3% of the 5 ms budget) |
+| Overruns | 0 |
+
+The 0.12% period offset is within the HSI oscillator's ±1% tolerance. Execution time is dominated by the ~340 µs blocking I2C transfer.
+
+The 365 µs / 7.3% figure covers the loop work only. Every 40th iteration also does a ~45-character blocking UART print (~3.9 ms at 115200 baud). That still fits inside the 5 ms budget (zero overruns), but it will be moved off the blocking path before the motor/PID code is added.
+
+![Loop period](docs/loop_period.png)
+![Loop width](docs/loop_width.png)
+
+## Build and flash
+
+1. Open the folder in VS Code with the STM32Cube extension.
+2. Select the CMake **Debug** preset and build.
+3. Flash using the **ST-LINK GDB server** debug configuration.
+
+Serial output is on the ST-LINK virtual COM port at 115200 baud.
+
+## Roadmap
+
+- TB6612FNG motor driver with Pololu 50:1 micro metal gearmotors with encoders
+- Cascaded PID balance control
+- Battery power (3S LiPo + 5 V regulator)
+- Custom PCB
+- FreeRTOS and DMA/interrupt-driven I2C
+
+## License
+
+My own code is under the [MIT License](LICENSE). The HAL, CMSIS and BSP files in `Drivers/` keep their original ST and Arm licenses (see the `LICENSE.txt` files there).

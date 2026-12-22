@@ -1,0 +1,31 @@
+# Build output
+build/
+*.elf
+*.bin
+*.hex
+*.map
+*.o
+*.d
+*.a
+*.lst
+
+# Tool caches / scratch
+.cache/
+mx.scratch
+
+# OS junk
+Thumbs.db
+.DS_Store
+
+# PulseView session file
+docs/*.pvs
+
+# VS Code: keep only launch/tasks/settings
+.vscode/*
+!.vscode/launch.json
+!.vscode/tasks.json
+!.vscode/settings.json
+
+# IDE state
+.settings/
+.clangd
