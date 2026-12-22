@@ -83,9 +83,13 @@ int __io_putchar(int ch)
 
 /* ---------- Register-level I2C1 driver (STM32F4) ---------- */
 
+// 5 us busy-wait using the DWT cycle counter (enabled in main); wrap-safe unsigned subtraction
 static void delay_5us(void)
 {
-  for (volatile uint32_t i = 0; i < 80; i++) { }   // ~5 us at 84 MHz (approximate, not calibrated)
+  uint32_t start = DWT->CYCCNT;
+  uint32_t ticks = 5U * (SystemCoreClock / 1000000U);
+  // iteration cap: if the counter is not running this still exits (each pass takes >= 1 cycle)
+  for (uint32_t n = 0; n < ticks && (DWT->CYCCNT - start) < ticks; n++) { }
 }
 
 // Free a stuck I2C bus (e.g. IMU left holding SDA low after a reset mid-transfer)
@@ -132,17 +136,18 @@ static void halt_with_error(const char *msg, int code)
   }
 }
 
-// Wait for a flag in SR1. Returns -1 on NACK, -2 on timeout (bus is recovered first).
+// Wait for a flag in SR1. Returns -1 on NACK, -2 on timeout.
 static int i2c_wait_sr1(uint32_t flag)
 {
   uint32_t t = I2C_TIMEOUT;
   while (!(I2C1->SR1 & flag)) {
     if (I2C1->SR1 & I2C_SR1_AF) {          // device did not acknowledge
-      i2c_recover();
+      I2C1->SR1 &= ~I2C_SR1_AF;
+      I2C1->CR1 |= I2C_CR1_STOP;
       return -1;
     }
     if (--t == 0) {                        // flag never appeared
-      i2c_recover();
+      I2C1->CR1 |= I2C_CR1_STOP;
       return -2;
     }
   }
@@ -157,7 +162,7 @@ static void i2c_wait_stop(void)
 }
 
 // Write one byte to a device register
-static int i2c_write_reg(uint8_t addr, uint8_t reg, uint8_t value)
+static int i2c_write_reg_raw(uint8_t addr, uint8_t reg, uint8_t value)
 {
   I2C1->CR1 |= I2C_CR1_START;
   if (i2c_wait_sr1(I2C_SR1_SB)) return -1;
@@ -174,7 +179,7 @@ static int i2c_write_reg(uint8_t addr, uint8_t reg, uint8_t value)
 }
 
 // Read len bytes starting at a device register (uses register auto-increment)
-static int i2c_read_regs(uint8_t addr, uint8_t reg, uint8_t *buf, uint8_t len)
+static int i2c_read_regs_raw(uint8_t addr, uint8_t reg, uint8_t *buf, uint8_t len)
 {
   // 1) Send the register address
   I2C1->CR1 |= I2C_CR1_START;
@@ -214,7 +219,38 @@ static int i2c_read_regs(uint8_t addr, uint8_t reg, uint8_t *buf, uint8_t len)
   return 0;
 }
 
+// Public entry points: run the transaction, and if it failed, recover the bus once.
+static int i2c_write_reg(uint8_t addr, uint8_t reg, uint8_t value)
+{
+  int rc = i2c_write_reg_raw(addr, reg, value);
+  if (rc != 0) i2c_recover();
+  return rc;
+}
+
+static int i2c_read_regs(uint8_t addr, uint8_t reg, uint8_t *buf, uint8_t len)
+{
+  int rc = i2c_read_regs_raw(addr, reg, buf, len);
+  if (rc != 0) i2c_recover();
+  return rc;
+}
+
 /* ---------- LSM6DSOX ---------- */
+
+// Software-reset the IMU: CTRL3_C (0x12) bit 0 = SW_RESET, self-clearing (LSM6DSOX datasheet,
+// CTRL3_C register description; bit layout from memory, not re-checked against the PDF here).
+// Waits at most ~10 ms for the bit to clear. Returns 0 on success.
+static int imu_soft_reset(void)
+{
+  int rc = i2c_write_reg(LSM_ADDR, 0x12, 0x01);
+  if (rc != 0) return rc;
+  uint32_t t0 = HAL_GetTick();
+  uint8_t v = 0x01;
+  while (HAL_GetTick() - t0 < 10U) {
+    if (i2c_read_regs_raw(LSM_ADDR, 0x12, &v, 1) == 0 && !(v & 0x01)) return 0;
+  }
+  i2c_recover();                          // reads kept failing: leave the bus clean for the caller
+  return -10;
+}
 
 // Read gyro + accel in one 12-byte burst starting at OUTX_L_G (0x22)
 static int imu_read(imu_t *m)
@@ -272,15 +308,30 @@ int main(void)
   MX_TIM6_Init();
   MX_USART2_UART_Init();
   /* USER CODE BEGIN 2 */
+  setvbuf(stdout, NULL, _IONBF, 0);                 // no buffering: every print appears immediately
+
+  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;   // enable DWT cycle counter for delay_5us()
+  DWT->CYCCNT = 0;
+  DWT->CTRL  |= DWT_CTRL_CYCCNTENA_Msk;
+
   printf("\r\nbalance_bot starting\r\n");
+  printf("I2C init ok\r\n");                         // MX_I2C1_Init() returned (it halts in Error_Handler otherwise)
+
+  // The IMU keeps its state across an MCU reset, so free the bus before the first transaction
+  i2c_recover();
+  printf("bus recovered\r\n");
 
   // Check the IMU is answering: WHO_AM_I (0x0F) should be 0x6C
   uint8_t id = 0;
   int err = i2c_read_regs(LSM_ADDR, 0x0F, &id, 1);
   printf("LSM6DSOX: err=%d, ID=0x%02X (expect 0x6C)\r\n", err, id);
   if (err != 0 || id != 0x6C) halt_with_error("IMU WHO_AM_I check failed", err);
+  printf("WHO_AM_I ok\r\n");
 
-  // IMU setup
+  // Put the IMU in a known state, then configure it
+  if ((err = imu_soft_reset()) != 0) halt_with_error("IMU soft reset failed", err);
+  printf("IMU reset ok\r\n");
+
   if ((err = i2c_write_reg(LSM_ADDR, 0x12, 0x44)) != 0)   // CTRL3_C: block data update + auto-increment
     halt_with_error("IMU config write CTRL3_C failed", err);
   if ((err = i2c_write_reg(LSM_ADDR, 0x10, 0x50)) != 0)   // CTRL1_XL: 208 Hz, +/-2 g
@@ -288,6 +339,7 @@ int main(void)
   if ((err = i2c_write_reg(LSM_ADDR, 0x11, 0x50)) != 0)   // CTRL2_G: 208 Hz, 250 dps
     halt_with_error("IMU config write CTRL2_G failed", err);
   HAL_Delay(100);
+  printf("IMU config ok\r\n");
 
   // Gyro bias calibration: average 2 s of readings at rest
   printf("calibrating gyro, keep the board still...\r\n");
@@ -546,8 +598,25 @@ void Error_Handler(void)
   /* USER CODE BEGIN Error_Handler_Debug */
   /* User can add his own implementation to report the HAL error return state */
   __disable_irq();
-  while (1)
-  {
+
+  // Everything below is polling-only (no interrupts, no SysTick), so it works from any failure point
+  __HAL_RCC_GPIOA_CLK_ENABLE();
+  GPIO_InitTypeDef g = {0};
+  g.Pin   = GPIO_PIN_5;                           // LD2
+  g.Mode  = GPIO_MODE_OUTPUT_PP;
+  g.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOA, &g);
+
+  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+  DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+  uint32_t half_period = SystemCoreClock / 4U;    // toggle every 250 ms -> 2 Hz blink
+
+  for (uint32_t n = 0; ; n++) {
+    if ((n & 3U) == 0U)                           // once per second; no-op if the UART isn't initialised yet
+      HAL_UART_Transmit(&huart2, (uint8_t *)"Error_Handler\r\n", 15, 50);
+    HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_5);
+    uint32_t t0 = DWT->CYCCNT;
+    while ((DWT->CYCCNT - t0) < half_period) { }
   }
   /* USER CODE END Error_Handler_Debug */
 }
