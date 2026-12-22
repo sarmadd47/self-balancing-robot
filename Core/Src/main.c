@@ -37,7 +37,8 @@ typedef struct { float ax, ay, az, gx, gy, gz; } imu_t;   // accel in g, gyro in
 #define DT           (1.0f / LOOP_HZ) // seconds per loop
 #define ALPHA        0.98f            // complementary filter: trust in the gyro
 #define RAD2DEG      57.29578f
-#define I2C_TIMEOUT  100000U          // polling limit so a dead bus can't hang the program
+#define I2C_TIMEOUT  8000U            // ~1 ms: each poll is ~10 cycles at 84 MHz; a byte takes ~22 us, so this is ample
+                                      // yet a dead bus still fails well inside the 5 ms loop period
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -57,6 +58,7 @@ UART_HandleTypeDef huart2;
 /* USER CODE BEGIN PV */
 volatile uint8_t  loop_tick = 0;   // set by the TIM6 interrupt every 5 ms
 volatile uint32_t overruns  = 0;   // ticks that arrived before the last one was handled
+volatile uint32_t read_fails = 0;  // main-loop IMU reads that failed
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -81,18 +83,66 @@ int __io_putchar(int ch)
 
 /* ---------- Register-level I2C1 driver (STM32F4) ---------- */
 
-// Wait for a flag in SR1. Returns -1 on NACK, -2 on timeout.
+static void delay_5us(void)
+{
+  for (volatile uint32_t i = 0; i < 80; i++) { }   // ~5 us at 84 MHz (approximate, not calibrated)
+}
+
+// Free a stuck I2C bus (e.g. IMU left holding SDA low after a reset mid-transfer)
+// and restore the peripheral.
+static void i2c_recover(void)
+{
+  GPIO_InitTypeDef g = {0};
+
+  HAL_I2C_DeInit(&hi2c1);                         // also releases PB8/PB9
+
+  g.Pin   = GPIO_PIN_8 | GPIO_PIN_9;              // SCL, SDA as open-drain GPIO (idle high)
+  g.Mode  = GPIO_MODE_OUTPUT_OD;
+  g.Pull  = GPIO_NOPULL;
+  g.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOB, &g);
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_8 | GPIO_PIN_9, GPIO_PIN_SET);
+  delay_5us();
+
+  // A slave stuck mid-byte lets go of SDA after at most 9 clocks
+  for (int i = 0; i < 9 && HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_9) == GPIO_PIN_RESET; i++) {
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_8, GPIO_PIN_RESET);  delay_5us();
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_8, GPIO_PIN_SET);    delay_5us();
+  }
+
+  // Manual STOP: SDA low -> high while SCL is high
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_9, GPIO_PIN_RESET);    delay_5us();
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_9, GPIO_PIN_SET);      delay_5us();
+
+  HAL_I2C_Init(&hi2c1);                           // restore peripheral and AF4 pins
+
+  if (I2C1->SR2 & I2C_SR2_BUSY) {                 // peripheral still thinks the bus is busy
+    I2C1->CR1 |= I2C_CR1_SWRST;
+    I2C1->CR1 &= ~I2C_CR1_SWRST;
+    HAL_I2C_Init(&hi2c1);
+  }
+}
+
+// Print an error once per second, forever. TIM6 is not running yet.
+static void halt_with_error(const char *msg, int code)
+{
+  while (1) {
+    printf("ERROR: %s (code %d)\r\n", msg, code);
+    HAL_Delay(1000);
+  }
+}
+
+// Wait for a flag in SR1. Returns -1 on NACK, -2 on timeout (bus is recovered first).
 static int i2c_wait_sr1(uint32_t flag)
 {
   uint32_t t = I2C_TIMEOUT;
   while (!(I2C1->SR1 & flag)) {
     if (I2C1->SR1 & I2C_SR1_AF) {          // device did not acknowledge
-      I2C1->SR1 &= ~I2C_SR1_AF;
-      I2C1->CR1 |= I2C_CR1_STOP;
+      i2c_recover();
       return -1;
     }
     if (--t == 0) {                        // flag never appeared
-      I2C1->CR1 |= I2C_CR1_STOP;
+      i2c_recover();
       return -2;
     }
   }
@@ -228,26 +278,30 @@ int main(void)
   uint8_t id = 0;
   int err = i2c_read_regs(LSM_ADDR, 0x0F, &id, 1);
   printf("LSM6DSOX: err=%d, ID=0x%02X (expect 0x6C)\r\n", err, id);
+  if (err != 0 || id != 0x6C) halt_with_error("IMU WHO_AM_I check failed", err);
 
   // IMU setup
-  i2c_write_reg(LSM_ADDR, 0x12, 0x44);   // CTRL3_C: block data update + auto-increment
-  i2c_write_reg(LSM_ADDR, 0x10, 0x50);   // CTRL1_XL: 208 Hz, +/-2 g
-  i2c_write_reg(LSM_ADDR, 0x11, 0x50);   // CTRL2_G: 208 Hz, 250 dps
+  if ((err = i2c_write_reg(LSM_ADDR, 0x12, 0x44)) != 0)   // CTRL3_C: block data update + auto-increment
+    halt_with_error("IMU config write CTRL3_C failed", err);
+  if ((err = i2c_write_reg(LSM_ADDR, 0x10, 0x50)) != 0)   // CTRL1_XL: 208 Hz, +/-2 g
+    halt_with_error("IMU config write CTRL1_XL failed", err);
+  if ((err = i2c_write_reg(LSM_ADDR, 0x11, 0x50)) != 0)   // CTRL2_G: 208 Hz, 250 dps
+    halt_with_error("IMU config write CTRL2_G failed", err);
   HAL_Delay(100);
 
   // Gyro bias calibration: average 2 s of readings at rest
   printf("calibrating gyro, keep the board still...\r\n");
-  imu_t m;
+  imu_t m = {0};
   float bias_x = 0;
   for (int i = 0; i < 400; i++) {
-    imu_read(&m);
+    if (imu_read(&m) != 0) halt_with_error("IMU read failed during calibration", i);
     bias_x += m.gx;
     HAL_Delay(5);
   }
   bias_x /= 400.0f;
 
   // Starting angle from gravity
-  imu_read(&m);
+  if (imu_read(&m) != 0) halt_with_error("IMU read failed after calibration", -1);
   float acc_angle  = atan2f(m.ay, m.az) * RAD2DEG;   // tilt from gravity alone
   float gyro_angle = acc_angle;                      // tilt from gyro alone (shows drift)
   float angle      = acc_angle;                      // fused estimate
@@ -279,6 +333,8 @@ int main(void)
         acc_angle   = atan2f(m.ay, m.az) * RAD2DEG;
         gyro_angle += rate * DT;
         angle = ALPHA * (angle + rate * DT) + (1.0f - ALPHA) * acc_angle;
+      } else {
+        read_fails++;                               // keep last estimate; bus was already recovered
       }
 
       GPIOA->BSRR = (uint32_t)GPIO_PIN_5 << 16;     // D13 low: loop work done
@@ -287,7 +343,7 @@ int main(void)
         printf("acc ");     print1(acc_angle);
         printf("  gyro ");  print1(gyro_angle);
         printf("  fused "); print1(angle);
-        printf("  ov %lu\r\n", overruns);
+        printf("  ov %lu  rf %lu\r\n", overruns, read_fails);
       }
     }
   }

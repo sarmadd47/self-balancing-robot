@@ -20,11 +20,12 @@ Two-wheeled self-balancing robot built around an STM32F446RE, with a custom PCB 
 
 ## Firmware
 
-Bare-metal C.
+C with no RTOS; STM32 HAL for peripheral initialisation, register-level I2C transfers.
 
 - **I2C:** register-level read/write routines (SR1/SR2 polling, ACK/NACK handling, timeouts).
 - **IMU:** configured for 208 Hz output, ±2 g accelerometer, 250 dps gyro, with block data update and register auto-increment. Data is read as a 12-byte burst.
 - **Control loop:** a TIM6 interrupt at 200 Hz sets a flag; the main loop does the work (nothing in the ISR). An overrun counter detects missed deadlines.
+- **IMU fault handling:** at startup the WHO_AM_I value, the config writes and every calibration read are checked; on failure the firmware prints the error once per second and does not start the loop. In the loop, failed reads are counted (`rf` in the serial output). After any I2C error or timeout, `i2c_recover()` frees a stuck bus (up to 9 SCL pulses and a manual STOP) and re-initialises the peripheral. I2C timeouts are about 1 ms.
 - **Tilt estimation:** gyro bias is calibrated at startup (400 samples over 2 s), then a complementary filter (alpha = 0.98) fuses the gyro rate with the accelerometer angle from `atan2`. After repeated tilting, gyro-only integration drifted to about -146° while the fused estimate tracked the accelerometer at about -109°.
 
 ## Timing verification
@@ -38,6 +39,8 @@ PA5 (D13) goes high during each loop iteration. It was measured with a logic ana
 | Overruns | 0 |
 
 The 0.12% period offset is within the HSI oscillator's ±1% tolerance. Execution time is dominated by the ~340 µs blocking I2C transfer.
+
+The 365 µs / 7.3% figure covers the loop work only. Every 40th iteration also does a ~45-character blocking UART print (~3.9 ms at 115200 baud). That still fits inside the 5 ms budget (zero overruns), but it will be moved off the blocking path before the motor/PID code is added.
 
 ![Loop period](docs/loop_period.png)
 ![Loop width](docs/loop_width.png)
@@ -57,3 +60,7 @@ Serial output is on the ST-LINK virtual COM port at 115200 baud.
 - Battery power (3S LiPo + 5 V regulator)
 - Custom PCB
 - FreeRTOS and DMA/interrupt-driven I2C
+
+## License
+
+My own code is under the [MIT License](LICENSE). The HAL, CMSIS and BSP files in `Drivers/` keep their original ST and Arm licenses (see the `LICENSE.txt` files there).

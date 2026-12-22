@@ -25,3 +25,7 @@ docs/*.pvs
 !.vscode/launch.json
 !.vscode/tasks.json
 !.vscode/settings.json
+
+# IDE state
+.settings/
+.clangd
