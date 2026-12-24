@@ -67,6 +67,22 @@ Normal boot with the startup progress messages:
 
 *Note: plugging the IMU in while the board is powered and then pressing RESET can leave the Nucleo's on-board ST-LINK unresponsive (no serial output, and the debugger reports a USB communication error) until the board is power-cycled. Power the board off before connecting or disconnecting sensors.*
 
+## Motor and encoder bring-up
+
+- **Driver and motors:** TB6612FNG breakout driving two Pololu 50:1 micro metal gearmotors (12 V) with 12 CPR magnetic encoders. The encoders are powered from 3.3 V, so their outputs are 3.3 V logic.
+- **Power:** 12 V from a bench supply on VM, current-limited to 0.5 A for testing. The logic, encoders and IMU run from the Nucleo's 3.3 V.
+- **PWM:** TIM1 CH1/CH2 on PA8 (D7) / PA9 (D8), 20 kHz (84 MHz / 4200).
+- **Direction pins:** AIN1 PA4 (A2), AIN2 PB0 (A3), BIN1 PC1 (A4), BIN2 PC0 (A5), STBY PA10 (D2).
+- **Encoders (quadrature, x4 mode):** left on TIM2 (PA0/A0, PA1/A1, 32-bit); right on TIM3 (PA6/D12, PA7/D11, 16-bit, to be extended in software later).
+
+**Test:** the Nucleo user button cycles STOP / A FWD / A REV / B FWD / B REV at 30% duty. Each motor moved only its own encoder count, and the count direction reversed with the command. At 30% duty each encoder read roughly 300-315 counts per 200 ms (about 1,500 counts/s). There were zero loop overruns and zero IMU read failures throughout.
+
+**Notes for the balance controller:**
+
+- Both motors count negative on "forward".
+- The motors are mirror-mounted, so one motor's direction will be inverted in software.
+- There is about a 5% speed difference between the two motors at the same duty.
+
 ## Build and flash
 
 1. Open the folder in VS Code with the STM32Cube extension.
@@ -77,11 +93,11 @@ Serial output is on the ST-LINK virtual COM port at 115200 baud.
 
 ## Roadmap
 
-- TB6612FNG motor driver with Pololu 50:1 micro metal gearmotors with encoders
-- Cascaded PID balance control
-- Battery power (3S LiPo + 5 V regulator)
-- Custom PCB
-- FreeRTOS and DMA/interrupt-driven I2C
+- [x] TB6612FNG motor driver with Pololu 50:1 micro metal gearmotors with encoders (bring-up verified)
+- [ ] Cascaded PID balance control
+- [ ] Battery power (3S LiPo + 5 V regulator)
+- [ ] Custom PCB
+- [ ] FreeRTOS and DMA/interrupt-driven I2C
 
 ## License
 
