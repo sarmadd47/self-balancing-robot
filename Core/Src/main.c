@@ -37,7 +37,12 @@ typedef struct { float ax, ay, az, gx, gy, gz; } imu_t;   // accel in g, gyro in
 #define DT           (1.0f / LOOP_HZ) // seconds per loop
 #define ALPHA        0.98f            // complementary filter: trust in the gyro
 #define RAD2DEG      57.29578f
-#define I2C_TIMEOUT  8000U            // ~1 ms: each poll is ~10 cycles at 84 MHz; a byte takes ~22 us, so this is ample
+#define PWM_ARR      4199U            // TIM1 auto-reload (20 kHz)
+#define TEST_DUTY    300              // bring-up test duty, per mille
+#define BTN_LOCKOUT  50               // 250 ms of 200 Hz ticks
+#define BTN_PORT     GPIOC            // Nucleo B1, active low
+#define BTN_PIN      GPIO_PIN_13
+#define I2C_TIMEOUT  8000U           // ~1 ms: each poll is ~10 cycles at 84 MHz; a byte takes ~22 us, so this is ample
                                       // yet a dead bus still fails well inside the 5 ms loop period
 /* USER CODE END PD */
 
@@ -51,6 +56,9 @@ typedef struct { float ax, ay, az, gx, gy, gz; } imu_t;   // accel in g, gyro in
 
 I2C_HandleTypeDef hi2c1;
 
+TIM_HandleTypeDef htim1;
+TIM_HandleTypeDef htim2;
+TIM_HandleTypeDef htim3;
 TIM_HandleTypeDef htim6;
 
 UART_HandleTypeDef huart2;
@@ -67,12 +75,48 @@ static void MX_GPIO_Init(void);
 static void MX_I2C1_Init(void);
 static void MX_TIM6_Init(void);
 static void MX_USART2_UART_Init(void);
+static void MX_TIM1_Init(void);
+static void MX_TIM2_Init(void);
+static void MX_TIM3_Init(void);
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+
+/* ---------- TB6612FNG motor driver ---------- */
+// motor: 'A' or 'B'; duty: -1000..1000 per mille (clamped). 0 = both inputs low (stop).
+static void motor_set(char motor, int duty)
+{
+  if (duty > 1000) duty = 1000;
+  if (duty < -1000) duty = -1000;
+  uint32_t ccr = (uint32_t)(duty < 0 ? -duty : duty) * (PWM_ARR + 1U) / 1000U;
+  GPIO_PinState in1 = (duty > 0) ? GPIO_PIN_SET : GPIO_PIN_RESET;
+  GPIO_PinState in2 = (duty < 0) ? GPIO_PIN_SET : GPIO_PIN_RESET;
+
+  if (motor == 'A') {
+    HAL_GPIO_WritePin(AIN1_GPIO_Port, AIN1_Pin, in1);
+    HAL_GPIO_WritePin(AIN2_GPIO_Port, AIN2_Pin, in2);
+    __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, ccr);
+  } else if (motor == 'B') {
+    HAL_GPIO_WritePin(BIN1_GPIO_Port, BIN1_Pin, in1);
+    HAL_GPIO_WritePin(BIN2_GPIO_Port, BIN2_Pin, in2);
+    __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_2, ccr);
+  }
+}
+
+// Test modes, cycled by B1
+static const char *const mode_name[] = {
+  "STOP", "A FWD 30%", "A REV 30%", "B FWD 30%", "B REV 30%"
+};
+#define NUM_MODES (sizeof mode_name / sizeof mode_name[0])
+
+static void apply_mode(uint8_t mode)
+{
+  motor_set('A', mode == 1 ? TEST_DUTY : mode == 2 ? -TEST_DUTY : 0);
+  motor_set('B', mode == 3 ? TEST_DUTY : mode == 4 ? -TEST_DUTY : 0);
+}
 
 /* ---------- printf over USART2 (ST-LINK virtual COM port) ---------- */
 int __io_putchar(int ch)
@@ -265,13 +309,6 @@ static int imu_read(imu_t *m)
   return 0;
 }
 
-// Print a float with one decimal place (printf here has no %f)
-static void print1(float x)
-{
-  int32_t t = (int32_t)(x * 10.0f + (x >= 0 ? 0.5f : -0.5f));
-  if (t < 0) { printf("-"); t = -t; }
-  printf("%ld.%ld", t / 10, t % 10);
-}
 
 /* USER CODE END 0 */
 
@@ -307,6 +344,9 @@ int main(void)
   MX_I2C1_Init();
   MX_TIM6_Init();
   MX_USART2_UART_Init();
+  MX_TIM1_Init();
+  MX_TIM2_Init();
+  MX_TIM3_Init();
   /* USER CODE BEGIN 2 */
   setvbuf(stdout, NULL, _IONBF, 0);                 // no buffering: every print appears immediately
 
@@ -360,6 +400,20 @@ int main(void)
   uint32_t n = 0;
 
   HAL_TIM_Base_Start_IT(&htim6);         // start the 200 Hz loop
+
+  // Motors + encoders: stopped at boot, driver enabled last
+  HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_1);
+  HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_2);
+  HAL_TIM_Encoder_Start(&htim2, TIM_CHANNEL_ALL);
+  HAL_TIM_Encoder_Start(&htim3, TIM_CHANNEL_ALL);
+  motor_set('A', 0);
+  motor_set('B', 0);
+  HAL_GPIO_WritePin(STBY_GPIO_Port, STBY_Pin, GPIO_PIN_SET);
+
+  uint8_t  mode = 0;                     // index into mode_name
+  uint8_t  lockout = 0;                  // ticks left before B1 is read again
+  int32_t  prev_l = 0;
+  int16_t  prev_r = 0;
   /* USER CODE END 2 */
 
   /* Initialize leds */
@@ -391,11 +445,23 @@ int main(void)
 
       GPIOA->BSRR = (uint32_t)GPIO_PIN_5 << 16;     // D13 low: loop work done
 
+      if (lockout) {
+        lockout--;
+      } else if (HAL_GPIO_ReadPin(BTN_PORT, BTN_PIN) == GPIO_PIN_RESET) {
+        lockout = BTN_LOCKOUT;
+        mode = (mode + 1) % NUM_MODES;
+        apply_mode(mode);
+        printf("mode %u: %s\r\n", mode, mode_name[mode]);
+      }
+
       if (++n % 40 == 0) {                          // print 5 times per second
-        printf("acc ");     print1(acc_angle);
-        printf("  gyro ");  print1(gyro_angle);
-        printf("  fused "); print1(angle);
-        printf("  ov %lu  rf %lu\r\n", overruns, read_fails);
+        int32_t l = (int32_t)__HAL_TIM_GET_COUNTER(&htim2);
+        int16_t r = (int16_t)__HAL_TIM_GET_COUNTER(&htim3);
+        printf("m%u A %ld %+ld B %d %+d ov%lu rf%lu\r\n", mode,
+               (long)l, (long)(int32_t)((uint32_t)l - (uint32_t)prev_l),
+               r, (int16_t)(r - prev_r), overruns, read_fails);
+        prev_l = l;
+        prev_r = r;
       }
     }
   }
@@ -484,6 +550,183 @@ static void MX_I2C1_Init(void)
 }
 
 /**
+  * @brief TIM1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_TIM1_Init(void)
+{
+
+  /* USER CODE BEGIN TIM1_Init 0 */
+
+  /* USER CODE END TIM1_Init 0 */
+
+  TIM_ClockConfigTypeDef sClockSourceConfig = {0};
+  TIM_MasterConfigTypeDef sMasterConfig = {0};
+  TIM_OC_InitTypeDef sConfigOC = {0};
+  TIM_BreakDeadTimeConfigTypeDef sBreakDeadTimeConfig = {0};
+
+  /* USER CODE BEGIN TIM1_Init 1 */
+
+  /* USER CODE END TIM1_Init 1 */
+  htim1.Instance = TIM1;
+  htim1.Init.Prescaler = 0;
+  htim1.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim1.Init.Period = 4199;
+  htim1.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim1.Init.RepetitionCounter = 0;
+  htim1.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  if (HAL_TIM_Base_Init(&htim1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
+  if (HAL_TIM_ConfigClockSource(&htim1, &sClockSourceConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_TIM_PWM_Init(&htim1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
+  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+  if (HAL_TIMEx_MasterConfigSynchronization(&htim1, &sMasterConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sConfigOC.OCMode = TIM_OCMODE_PWM1;
+  sConfigOC.Pulse = 0;
+  sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
+  sConfigOC.OCNPolarity = TIM_OCNPOLARITY_HIGH;
+  sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
+  sConfigOC.OCIdleState = TIM_OCIDLESTATE_RESET;
+  sConfigOC.OCNIdleState = TIM_OCNIDLESTATE_RESET;
+  if (HAL_TIM_PWM_ConfigChannel(&htim1, &sConfigOC, TIM_CHANNEL_1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_TIM_PWM_ConfigChannel(&htim1, &sConfigOC, TIM_CHANNEL_2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sBreakDeadTimeConfig.OffStateRunMode = TIM_OSSR_DISABLE;
+  sBreakDeadTimeConfig.OffStateIDLEMode = TIM_OSSI_DISABLE;
+  sBreakDeadTimeConfig.LockLevel = TIM_LOCKLEVEL_OFF;
+  sBreakDeadTimeConfig.DeadTime = 0;
+  sBreakDeadTimeConfig.BreakState = TIM_BREAK_DISABLE;
+  sBreakDeadTimeConfig.BreakPolarity = TIM_BREAKPOLARITY_HIGH;
+  sBreakDeadTimeConfig.AutomaticOutput = TIM_AUTOMATICOUTPUT_DISABLE;
+  if (HAL_TIMEx_ConfigBreakDeadTime(&htim1, &sBreakDeadTimeConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN TIM1_Init 2 */
+
+  /* USER CODE END TIM1_Init 2 */
+  HAL_TIM_MspPostInit(&htim1);
+
+}
+
+/**
+  * @brief TIM2 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_TIM2_Init(void)
+{
+
+  /* USER CODE BEGIN TIM2_Init 0 */
+
+  /* USER CODE END TIM2_Init 0 */
+
+  TIM_Encoder_InitTypeDef sConfig = {0};
+  TIM_MasterConfigTypeDef sMasterConfig = {0};
+
+  /* USER CODE BEGIN TIM2_Init 1 */
+
+  /* USER CODE END TIM2_Init 1 */
+  htim2.Instance = TIM2;
+  htim2.Init.Prescaler = 0;
+  htim2.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim2.Init.Period = 4294967295;
+  htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim2.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  sConfig.EncoderMode = TIM_ENCODERMODE_TI12;
+  sConfig.IC1Polarity = TIM_ICPOLARITY_RISING;
+  sConfig.IC1Selection = TIM_ICSELECTION_DIRECTTI;
+  sConfig.IC1Prescaler = TIM_ICPSC_DIV1;
+  sConfig.IC1Filter = 6;
+  sConfig.IC2Polarity = TIM_ICPOLARITY_RISING;
+  sConfig.IC2Selection = TIM_ICSELECTION_DIRECTTI;
+  sConfig.IC2Prescaler = TIM_ICPSC_DIV1;
+  sConfig.IC2Filter = 0;
+  if (HAL_TIM_Encoder_Init(&htim2, &sConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
+  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+  if (HAL_TIMEx_MasterConfigSynchronization(&htim2, &sMasterConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN TIM2_Init 2 */
+
+  /* USER CODE END TIM2_Init 2 */
+
+}
+
+/**
+  * @brief TIM3 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_TIM3_Init(void)
+{
+
+  /* USER CODE BEGIN TIM3_Init 0 */
+
+  /* USER CODE END TIM3_Init 0 */
+
+  TIM_Encoder_InitTypeDef sConfig = {0};
+  TIM_MasterConfigTypeDef sMasterConfig = {0};
+
+  /* USER CODE BEGIN TIM3_Init 1 */
+
+  /* USER CODE END TIM3_Init 1 */
+  htim3.Instance = TIM3;
+  htim3.Init.Prescaler = 0;
+  htim3.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim3.Init.Period = 65535;
+  htim3.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim3.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  sConfig.EncoderMode = TIM_ENCODERMODE_TI12;
+  sConfig.IC1Polarity = TIM_ICPOLARITY_RISING;
+  sConfig.IC1Selection = TIM_ICSELECTION_DIRECTTI;
+  sConfig.IC1Prescaler = TIM_ICPSC_DIV1;
+  sConfig.IC1Filter = 6;
+  sConfig.IC2Polarity = TIM_ICPOLARITY_RISING;
+  sConfig.IC2Selection = TIM_ICSELECTION_DIRECTTI;
+  sConfig.IC2Prescaler = TIM_ICPSC_DIV1;
+  sConfig.IC2Filter = 6;
+  if (HAL_TIM_Encoder_Init(&htim3, &sConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
+  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+  if (HAL_TIMEx_MasterConfigSynchronization(&htim3, &sMasterConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN TIM3_Init 2 */
+
+  /* USER CODE END TIM3_Init 2 */
+
+}
+
+/**
   * @brief TIM6 Initialization Function
   * @param None
   * @retval None
@@ -561,6 +804,7 @@ static void MX_USART2_UART_Init(void)
   */
 static void MX_GPIO_Init(void)
 {
+  GPIO_InitTypeDef GPIO_InitStruct = {0};
   /* USER CODE BEGIN MX_GPIO_Init_1 */
 
   /* USER CODE END MX_GPIO_Init_1 */
@@ -570,6 +814,36 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOH_CLK_ENABLE();
   __HAL_RCC_GPIOA_CLK_ENABLE();
   __HAL_RCC_GPIOB_CLK_ENABLE();
+
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(GPIOC, BIN2_Pin|BIN1_Pin, GPIO_PIN_RESET);
+
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(GPIOA, AIN1_Pin|STBY_Pin, GPIO_PIN_RESET);
+
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(AIN2_GPIO_Port, AIN2_Pin, GPIO_PIN_RESET);
+
+  /*Configure GPIO pins : BIN2_Pin BIN1_Pin */
+  GPIO_InitStruct.Pin = BIN2_Pin|BIN1_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
+
+  /*Configure GPIO pins : AIN1_Pin STBY_Pin */
+  GPIO_InitStruct.Pin = AIN1_Pin|STBY_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+  /*Configure GPIO pin : AIN2_Pin */
+  GPIO_InitStruct.Pin = AIN2_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(AIN2_GPIO_Port, &GPIO_InitStruct);
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
 
