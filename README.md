@@ -83,6 +83,24 @@ Normal boot with the startup progress messages:
 - The motors are mirror-mounted, so one motor's direction will be inverted in software.
 - There is about a 5% speed difference between the two motors at the same duty.
 
+## Chassis v1 (foam board)
+
+<p>
+  <img src="docs/chassis_front.jpg" width="300" alt="Chassis front: Nucleo on the spine, IMU on the base">
+  <img src="docs/chassis_back.jpg" width="300" alt="Chassis back: breadboard with the motor driver">
+  <img src="docs/chassis_motor.jpg" width="300" alt="Gearmotor in its bracket under the base">
+</p>
+
+- **Frame:** hand-cut 3/16 in (4.8 mm) black foam board, hot-glued: a 114 x 68 mm base, two side walls (70 x 190 mm), a center spine (86.5 x 190 mm) and a top plate with a battery tray. It was laid out as a 3D model first, with a cut list.
+- **Layout:** the motors hang under the base on the axle line, and the IMU sits low on the base near the axle. The Nucleo is on the front of the spine with its USB port on top, and the breadboard is on the back. The battery will sit high in the tray: a tall robot with its mass high falls more slowly, which makes it easier to balance.
+- **Battery tray:** its walls are taller than the pack, so a fall lands on foam rather than on the LiPo.
+- **Motor mounts:** Pololu #989 brackets, held with #2-56 screws through the base. Popsicle-stick backers under the screw heads stop them from crushing the foam.
+- **Fixes during the build:**
+  - The encoder end of each motor pushed against the base and tilted the wheels inward. I carved a shallow pocket in the base for each one.
+  - The Nucleo's mounting holes land behind the breadboard, so its standoffs are hot-glued to the spine instead of bolted through it.
+  - A motor driver that wasn't fully seated in the breadboard stopped both motors. I pressed it in with the spine supported from behind.
+- **Verified on the chassis:** IMU WHO_AM_I and configuration ok; both encoders count; all motor modes pass at 12 V / 0.5 A; zero overruns and zero read failures throughout.
+
 ## Build and flash
 
 1. Open the folder in VS Code with the STM32Cube extension.
@@ -94,6 +112,7 @@ Serial output is on the ST-LINK virtual COM port at 115200 baud.
 ## Roadmap
 
 - [x] TB6612FNG motor driver with Pololu 50:1 micro metal gearmotors with encoders (bring-up verified)
+- [x] Chassis v1 (foam board), fully wired and tested
 - [ ] Cascaded PID balance control
 - [ ] Battery power (3S LiPo + 5 V regulator)
 - [ ] Custom PCB
